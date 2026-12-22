@@ -1,0 +1,273 @@
+name: xmlstarlet
+title: XMLStarlet
+summary: Queries, edits, validates, transforms and formats XML files on the command line with XPath, XSLT, DTD, XSD and RELAX NG.
+homepage: https://xmlstarlet.github.io/
+# X11 is libxslt's license, for the parts of the tr and sel commands that are
+# based on libxslt code.
+license: MIT AND X11
+upstream:
+  source: github-release
+  repository: xmlstarlet/xmlstarlet
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: "1.7.0"
+  artifact:
+    url: https://github.com/xmlstarlet/xmlstarlet/releases/download/{version}/xmlstarlet-{version}.tar.gz
+    checksums:
+      url: https://github.com/xmlstarlet/xmlstarlet/releases/download/{version}/xmlstarlet-{version}.tar.gz.sha256
+      algorithm: sha256
+    sha256: df4c93458fc6b2ad144d65dccf3ef251349871e0578c5bc59edbfeecf9bf3454
+image:
+  entrypoint: [xmlstarlet]
+  cmd: [--help]
+test:
+  - |
+    xmlstarlet --version > version.txt
+    if [ "$(head -n 1 version.txt)" != "$VERSION" ] \
+      || ! grep -Eq '^compiled against libxml2 [0-9.]+, linked with [0-9]+' version.txt \
+      || ! grep -Eq '^compiled against libxslt [0-9.]+, linked with [0-9]+' version.txt; then
+      echo "expected $VERSION and the libxml2 and libxslt versions, got:" >&2
+      cat version.txt >&2
+      exit 1
+    fi
+    # xml is upstream's name for the program.
+    xml --version > alias.txt
+    cmp version.txt alias.txt || { cat alias.txt >&2; exit 1; }
+    for tool in xmlstarlet xml; do
+      if [ "$(command -v "$tool")" != "/usr/local/bin/$tool" ]; then
+        echo "expected /usr/local/bin/$tool, got $(command -v "$tool")" >&2
+        exit 1
+      fi
+    done
+    xmlstarlet --help > help.txt
+    grep -Fqx 'Usage: xmlstarlet [<options>] <command> [<cmd-options>]' help.txt \
+      || { cat help.txt >&2; echo "unexpected usage line" >&2; exit 1; }
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        diff "$1" "$2" >&2 || true
+        exit 1
+      fi
+    }
+    status() {
+      expected="$1"
+      shift
+      code=0
+      "$@" > status.txt 2>&1 || code=$?
+      if [ "$code" != "$expected" ]; then
+        cat status.txt >&2
+        echo "$*: expected exit status $expected, got $code" >&2
+        exit 1
+      fi
+    }
+    cat > shop.xml <<'XML'
+    <?xml version="1.0"?>
+    <shop>
+      <item id="a1"><name>Tea</name><price>3.50</price></item>
+      <item id="b2"><name>Coffee</name><price>7.25</price></item>
+    </shop>
+    XML
+    {
+      xmlstarlet sel -t -v '/shop/item[@id="b2"]/name' -n shop.xml
+      xmlstarlet sel -t -v //name -n shop.xml
+      xmlstarlet sel -t -c '//item[1]/price' -n shop.xml
+      xmlstarlet sel -T -t -m /shop/item -s D:N:- price -v 'concat(@id, " ", name)' -n shop.xml
+      xmlstarlet sel -t -v 'sum(//price)' -n < shop.xml
+      xmlstarlet sel -t -v 'count(//item)' -n - < shop.xml
+    } > sel.txt
+    printf '%s\n' Coffee Tea Coffee '<price>3.50</price>' 'b2 Coffee' 'a1 Tea' 10.75 2 > expected.txt
+    check expected.txt sel.txt
+    # -N binds a prefix; _ is the default namespace of the document.
+    printf '<list xmlns="urn:example:list"><entry>one</entry></list>\n' > list.xml
+    {
+      xmlstarlet sel -N l=urn:example:list -t -v /l:list/l:entry -n list.xml
+      xmlstarlet sel -t -v /_:list/_:entry -n list.xml
+    } > namespace.txt
+    printf 'one\none\n' > expected.txt
+    check expected.txt namespace.txt
+    # The exit status tells a match, no match and a file that does not parse.
+    printf '<shop><item></shop>\n' > broken.xml
+    status 0 xmlstarlet sel -t -v //name shop.xml
+    status 1 xmlstarlet sel -t -v //missing shop.xml
+    status 3 xmlstarlet sel -t -v //name broken.xml
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        diff "$1" "$2" >&2 || true
+        exit 1
+      fi
+    }
+    printf '%s\n' '<shop><item id="a1"><name>Tea</name><price>3.50</price></item>' \
+      '<item id="b2"><name>Coffee</name></item></shop>' > stock.xml
+    edit() {
+      xmlstarlet ed "$@" \
+        -u '/shop/item[@id="a1"]/price' -v 3.75 \
+        -d '/shop/item[@id="b2"]' \
+        -s '/shop/item[@id="a1"]' -t elem -n stock -v 12 \
+        -i '/shop/item[@id="a1"]' -t attr -n unit -v 'box & bag' \
+        stock.xml
+    }
+    cat > expected.xml <<'XML'
+    <?xml version="1.0"?>
+    <shop>
+      <item id="a1" unit="box &amp; bag">
+        <name>Tea</name>
+        <price>3.75</price>
+        <stock>12</stock>
+      </item>
+    </shop>
+    XML
+    edit > edited.xml
+    check expected.xml edited.xml
+    # -L rewrites the file itself and prints nothing.
+    chmod 640 stock.xml
+    edit -L > inplace.txt
+    check expected.xml stock.xml
+    if [ -s inplace.txt ]; then cat inplace.txt >&2; exit 1; fi
+    owner="$(stat -c '%u:%g %a' stock.xml)"
+    if [ "$owner" != "$(id -u):$(id -g) 640" ]; then
+      echo "ed -L: expected $(id -u):$(id -g) 640, got $owner" >&2
+      exit 1
+    fi
+    # -P keeps the formatting of the input, -O leaves out the declaration.
+    printf '<a><b>1</b>  <c/></a>\n' > plain.xml
+    xmlstarlet ed -P -O -u //b -v 2 plain.xml > kept.xml
+    printf '<a><b>2</b>  <c/></a>\n' > expected.xml
+    check expected.xml kept.xml
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        diff "$1" "$2" >&2 || true
+        exit 1
+      fi
+    }
+    printf '<qty>3</qty>\n' > good.xml
+    printf '<qty>none<more/></qty>\n' > bad.xml
+    printf '<qty>3\n' > broken.xml
+    printf '<!ELEMENT qty (#PCDATA)>\n' > qty.dtd
+    cat > qty.xsd <<'XML'
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="qty" type="xs:positiveInteger"/>
+    </xs:schema>
+    XML
+    cat > qty.rng <<'XML'
+    <element name="qty" xmlns="http://relaxng.org/ns/structure/1.0"
+        datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+      <data type="positiveInteger"/>
+    </element>
+    XML
+    for schema in '--dtd qty.dtd' '--xsd qty.xsd' '--relaxng qty.rng'; do
+      code=0
+      # shellcheck disable=SC2086 # an option and its file
+      xmlstarlet val $schema good.xml bad.xml > val.txt 2> val.err || code=$?
+      printf 'good.xml - valid\nbad.xml - invalid\n' > expected.txt
+      check expected.txt val.txt
+      if [ "$code" != 1 ]; then
+        cat val.err >&2
+        echo "val $schema: expected exit status 1, got $code" >&2
+        exit 1
+      fi
+      # shellcheck disable=SC2086
+      xmlstarlet val -q $schema good.xml > quiet.txt || { echo "val -q $schema failed" >&2; exit 1; }
+      if [ -s quiet.txt ]; then cat quiet.txt >&2; exit 1; fi
+    done
+    # Without a schema val checks well-formedness; -b lists the bad files.
+    if xmlstarlet val -b good.xml bad.xml broken.xml > val.txt 2> val.err; then
+      echo "val succeeded for broken.xml" >&2
+      exit 1
+    fi
+    printf 'broken.xml\n' > expected.txt
+    check expected.txt val.txt
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        diff "$1" "$2" >&2 || true
+        exit 1
+      fi
+    }
+    printf '<shop><item id="a1"><name>Tea</name></item><item id="b2"><name>Coffee</name></item></shop>' > names.xml
+    # str:padding is an EXSLT function.
+    cat > names.xsl <<'XML'
+    <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+        xmlns:str="http://exslt.org/strings" exclude-result-prefixes="str">
+      <xsl:output method="text"/>
+      <xsl:param name="mark"/>
+      <xsl:template match="/">
+        <xsl:for-each select="shop/item">
+          <xsl:value-of select="concat(str:padding(3, $mark), name, '&#10;')"/>
+        </xsl:for-each>
+      </xsl:template>
+    </xsl:stylesheet>
+    XML
+    xmlstarlet tr names.xsl -s "mark=*" names.xml > tr.txt
+    printf '***Tea\n***Coffee\n' > expected.txt
+    check expected.txt tr.txt
+    xmlstarlet fo --indent-spaces 4 names.xml > fo.xml
+    cat > expected.xml <<'XML'
+    <?xml version="1.0"?>
+    <shop>
+        <item id="a1">
+            <name>Tea</name>
+        </item>
+        <item id="b2">
+            <name>Coffee</name>
+        </item>
+    </shop>
+    XML
+    check expected.xml fo.xml
+    xmlstarlet el -v names.xml > el.txt
+    printf '%s\n' shop "shop/item[@id='a1']" shop/item/name "shop/item[@id='b2']" shop/item/name > expected.txt
+    check expected.txt el.txt
+    printf '<a z="1" b="2"><c/></a>\n' | xmlstarlet c14n > c14n.xml
+    printf '<a b="2" z="1"><c></c></a>' > expected.xml
+    check expected.xml c14n.xml
+    printf '<a b="1">x<c/></a>' | xmlstarlet pyx > pyx.txt
+    printf '(a\nAb 1\n-x\n(c\n)c\n)a\n' > expected.txt
+    check expected.txt pyx.txt
+    text='a < b & c'
+    escaped="$(xmlstarlet esc "$text")"
+    unescaped="$(xmlstarlet unesc "$escaped")"
+    if [ "$escaped" != 'a &lt; b &amp; c' ] || [ "$unescaped" != "$text" ]; then
+      echo "esc: got '$escaped', unesc: got '$unescaped'" >&2
+      exit 1
+    fi
+  - |
+    # fo and ed leave an external entity as it is. Without its DOCTYPE the
+    # document no longer parses in sel, so sel cannot read the file either.
+    printf 'classified\n' > private.txt
+    printf '%s\n' '<!DOCTYPE note [<!ENTITY file SYSTEM "private.txt">]>' '<note>&file;</note>' > entity.xml
+    xmlstarlet fo entity.xml > fo.xml
+    xmlstarlet ed -d //missing entity.xml > ed.xml
+    for f in fo.xml ed.xml; do
+      if ! grep -Fqx '<note>&file;</note>' "$f" || grep -q classified "$f"; then
+        cat "$f" >&2
+        echo "$f: expected the entity reference to be kept" >&2
+        exit 1
+      fi
+    done
+    xmlstarlet fo --dropdtd entity.xml > dropped.xml
+    printf '<?xml version="1.0"?>\n<note>&file;</note>\n' > expected.xml
+    cmp -s expected.xml dropped.xml || { cat dropped.xml >&2; exit 1; }
+    code=0
+    xmlstarlet sel -t -v /note dropped.xml > sel.txt 2>&1 || code=$?
+    if [ "$code" != 3 ] || grep -q classified sel.txt; then
+      cat sel.txt >&2
+      echo "sel: expected exit status 3 for an undefined entity, got $code" >&2
+      exit 1
+    fi
+examples:
+  - title: Print the value of an element
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/xmlstarlet sel -t -v /config/server/port -n config.xml
+  - title: Change a value in place
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/xmlstarlet ed -L -u /config/server/port -v 8080 config.xml
+  - title: Validate files against an XML Schema and list the invalid ones
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/xmlstarlet val --list-bad --xsd order.xsd order1.xml order2.xml
+  - title: Indent a file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/xmlstarlet fo feed.xml > feed-indented.xml
+  - title: Apply an XSLT stylesheet with a parameter
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/xmlstarlet tr page.xsl -s title=Report data.xml > page.html
