@@ -1,0 +1,97 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
+RUN apk add --no-cache \
+      build-base \
+      libxml2-dev \
+      libxslt-dev \
+      pkgconf \
+      scanelf
+
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/xmlstarlet/xmlstarlet/releases/download/${VERSION}/xmlstarlet-${VERSION}.tar.gz /tmp/
+WORKDIR /src
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    tar -xzf "/tmp/xmlstarlet-${VERSION}.tar.gz" --strip-components=1
+
+# make check runs upstream's examples against the distro's libxml2 and
+# libxslt. configure leaves the EXSLT functions out of the ed command without
+# failing when it cannot find them, so config.h is checked.
+ARG JOBS
+RUN ./configure \
+      --prefix=/usr/local \
+      --disable-install-docs; \
+    grep -Eqx '#define HAVE_EXSLT_XPATH_REGISTER 1' config.h \
+      || { echo 'config.h does not define HAVE_EXSLT_XPATH_REGISTER' >&2; exit 1; }; \
+    make -j"${JOBS:-$(nproc)}"; \
+    make -j"${JOBS:-$(nproc)}" check || { cat test-suite.log >&2; exit 1; }
+
+ARG BASE_IMAGE
+# Upstream calls the program xml. Debian, Ubuntu and Fedora install it as
+# xmlstarlet, Alpine and Homebrew under both names, as here.
+# runtime-deps lists the so: names xmlstarlet needs, plus the packages in
+# runtime-deps.alpine, which is empty.
+# NOTICES keeps the first comment with a copyright line from each source file,
+# so that a file with other terms in a later release is not missed. licenses/
+# holds the licenses of libxslt and libxml2, which some of the code is based
+# on and which the tarball lacks.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    make install DESTDIR=/out; \
+    mv /out/usr/local/bin/xml /out/usr/local/bin/xmlstarlet; \
+    ln -s xmlstarlet /out/usr/local/bin/xml; \
+    strip --strip-unneeded /out/usr/local/bin/xmlstarlet; \
+    /out/usr/local/bin/xmlstarlet --version > /tmp/xmlstarlet-version; \
+    test "$(head -n 1 /tmp/xmlstarlet-version)" = "${VERSION}" \
+      || { cat /tmp/xmlstarlet-version >&2; echo "expected version ${VERSION}" >&2; exit 1; }; \
+    meta=/out/usr/local/share/randomcontainers/xmlstarlet; \
+    mkdir -p "$meta/licenses"; \
+    grep -Fq 'Copyright (c) 2002-2004 Mikhail Grushinskiy' Copyright \
+      || { echo 'Copyright has changed; recheck the license' >&2; exit 1; }; \
+    cp Copyright "$meta/licenses/COPYING"; \
+    cp -R /tmp/licenses.extra/. "$meta/licenses/"; \
+    for f in src/*.c src/*.h; do \
+      awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ /[Cc]opyright|COPYRIGHT/) { printf "%s", b; exit } }' \
+        "$f" > /tmp/notice; \
+      if [ -s /tmp/notice ]; then printf '%s:\n\n' "$f"; cat /tmp/notice; echo; fi; \
+    done > "$meta/licenses/NOTICES"; \
+    grep -Fqx 'src/xml.c:' "$meta/licenses/NOTICES" \
+      || { cat "$meta/licenses/NOTICES" >&2; echo 'NOTICES has no entry for src/xml.c' >&2; exit 1; }; \
+    echo "${VERSION}" > "$meta/version"; \
+    echo "https://github.com/xmlstarlet/xmlstarlet/releases/download/${VERSION}/xmlstarlet-${VERSION}.tar.gz" > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "source-sha256: ${SOURCE_SHA256}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      sed -n 's/^  \$ \(\.\/configure .*\)/\1/p' config.log; \
+      cat /tmp/xmlstarlet-version; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | LC_ALL=C sort -u > /tmp/needed; \
+    for lib in libxml2 libxslt libexslt; do \
+      grep -q "^$lib\.so\." /tmp/needed \
+        || { cat /tmp/needed >&2; echo "xmlstarlet does not load $lib" >&2; exit 1; }; \
+    done; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/xmlstarlet/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /tmp/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "xmlstarlet"]
+CMD ["--help"]
